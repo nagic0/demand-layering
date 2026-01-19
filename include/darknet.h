@@ -699,6 +699,7 @@ struct layer {
 #if defined SEQUENTIAL || defined SYNC
     char *weights_file_name;
 #endif
+    volatile int *ready_flag;
 #endif
 };
 

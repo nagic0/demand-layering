@@ -1462,9 +1462,13 @@ network parse_network_cfg_custom(char *filename, int batch, int time_steps)
         layer l = { (LAYER_TYPE)0 };
         LAYER_TYPE lt = string_to_layer_type(s->type);
         if(lt == CONVOLUTIONAL){
+#ifdef NVTX
             nvtx_parse_conv = nvtxRangeStartA("Parse_conv"); 
+#endif
             l = parse_convolutional(options, params);
+#ifdef NVTX
             nvtxRangeEnd(nvtx_parse_conv);
+#endif
         }else if(lt == LOCAL){
             l = parse_local(options, params);
         }else if(lt == ACTIVE){
@@ -1866,6 +1870,7 @@ network parse_network_cfg_custom(char *filename, int batch, int time_steps)
 		   buf_size += 1024;
 		} 
 		/***** Direct I/O ON *****/
+        buf_size*=20;
 		
         printf("global_layer creation! %d(%d)\n", buf_size*4, (max_size_of_nweights+max_size_of_n)*sizeof(float));
 		//LAYER SIZE
@@ -2576,9 +2581,13 @@ void load_weights_upto(network *net, char *filename, int cutoff)
         layer *l = &net->layers[i];
         if (l->dontload) continue;
         if(l->type == CONVOLUTIONAL && l->share_layer == NULL){
+#ifdef NVTX
             nvtx_load_conv = nvtxRangeStartA("Load_conv"); 
+#endif
             load_convolutional_weights(l, fp);
+#ifdef NVTX
             nvtxRangeEnd(nvtx_load_conv);
+#endif
         }
         if (l->type == SHORTCUT && l->nweights > 0) {
             load_shortcut_weights(*l, fp);
@@ -2587,9 +2596,13 @@ void load_weights_upto(network *net, char *filename, int cutoff)
             load_implicit_weights(*l, fp);
         }
         if(l->type == CONNECTED){
+#ifdef NVTX
             nvtx_load_conn = nvtxRangeStartA("Load_connected"); 
+#endif
             load_connected_weights(*l, fp, transpose);
+#ifdef NVTX
             nvtxRangeEnd(nvtx_load_conn);
+#endif
         }
         if(l->type == BATCHNORM){
             load_batchnorm_weights(*l, fp);

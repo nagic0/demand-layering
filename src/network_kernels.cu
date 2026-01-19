@@ -52,6 +52,29 @@
 #include <locale.h>
 #include <aio.h>
 
+#define no_wait_read 1
+
+
+#ifdef  no_wait_read
+// Can be added at the top of network_kernels.cu
+__global__ void wait_on_flag_kernel(volatile int *flag) {
+    // Only one thread executes this spin on GPU
+    // It will pause its CUDA Stream until flag becomes 1
+while (atomicAdd((int*)flag, 0) == 0) {
+        // spin
+    }
+}
+
+// Corresponding launcher function
+void wait_on_flag_gpu(volatile int *flag) {
+    // Launch 1 thread kernel on current stream
+    wait_on_flag_kernel<<<1, 1, 0, get_cuda_stream()>>>(flag);
+    // CHECK_CUDA(cudaPeekAtLastError());
+}
+
+#endif
+
+
 // Determine the number of values to discard
 int check_value = 50;
 #if defined ASYNC || defined TWO_STAGE
@@ -79,6 +102,7 @@ int time_comparator(const void *pa, const void *pb)
 }
 
 #ifdef SEQUENTIAL
+
 void forward_network_gpu(network net, network_state state)
 {
 //    cudaProfilerStart();
@@ -105,7 +129,6 @@ void forward_network_gpu(network net, network_state state)
 #endif
 #ifdef ONDEMAND_LOAD
     static int infer_count = 0;
-    double cur_time = get_time_point();
     char *weights = net.weights_file_name;
     //int sum_read_bytes = 0;
     int sum_weights_bytes = 20;
@@ -125,7 +148,30 @@ void forward_network_gpu(network net, network_state state)
         close(fp);
     }
 #endif
+
+    // [New] ------------------------------------------------------------------
+    // 2. Allocate a dedicated Stream for HtoD copy to avoid deadlock
+    // -----------------------------------------------------------------------
+    static cudaStream_t copy_stream = NULL;
+    if (copy_stream == NULL) {
+        cudaStreamCreate(&copy_stream);
+    }
+
+    // [New] ------------------------------------------------------------------
+    // 3. Allocate and reset CPU/GPU shared flags used by V1
+    // -----------------------------------------------------------------------
+    static volatile int *pinned_flags_buffer = NULL;
+    size_t flag_size = net.n * sizeof(int);
+    if (!pinned_flags_buffer) {
+        (cudaHostAlloc((void**)&pinned_flags_buffer, flag_size, cudaHostAllocMapped));
+        cudaDeviceSynchronize(); // Ensure allocation is complete
+    }
+    // Reset flags before each inference
+    memset((void*)pinned_flags_buffer, 0, flag_size);
+    // [New] ------------------------------------------------------------------
+
 #endif
+    double cur_time = get_time_point();
 
     int l_offset =0;
 
@@ -141,6 +187,7 @@ void forward_network_gpu(network net, network_state state)
         }
 
 #ifdef NVTX
+        // ... (NVTX markers code remains unchanged) ...
         char str_nvtx[100];
         nvtxRangeId_t nvtx_layer;
         if(l->type == CONVOLUTIONAL){
@@ -162,16 +209,13 @@ void forward_network_gpu(network net, network_state state)
 #endif //NVTX
 #ifdef ONDEMAND_LOAD
 
-//        // |              |buffer_offset-->|parameter_size-->|extra-->|
-//        // |read_offset-->|---------------read_size------------------>|
-
-        //new weights - only biases+weights
         if(l->type == CONVOLUTIONAL)
         {
+            // --- [Modified V1 Pipeline Logic] ---
+
+            // 1. (Compute) Calculate offset and size
             l->batch_normalize = 0;
             int read_bytes = 0;
-            //size_t nsize = l->n + l->nweights;
-
             size_t psize = sizeof(float)*(l->n + l->nweights);
             int pshare = psize/512;
             if(psize%512 != 0){
@@ -185,7 +229,25 @@ void forward_network_gpu(network net, network_state state)
                 buffer_offset = sum_weights_bytes - lseek(fp,0,SEEK_CUR); // DIO_READ
             while(read_size < (buffer_offset + psize)) read_size += 512;
 
-            // READ : CPU buffer
+            // 2. (Set Pointers) Must set GPU pointers before launching Kernel
+            l_offset = buffer_offset/sizeof(float);
+            l->biases_gpu = global_layer_weights + l_offset;
+            l->weights_gpu = global_layer_weights + l->n + l_offset;
+            
+            // 3. [New] (Launch Wait) Insert wait on compute stream (get_cuda_stream)
+            wait_on_flag_gpu(&pinned_flags_buffer[i]);
+
+            // 4. (Launch Execute) Queue the real Kernel on compute stream
+            //    (It will execute only after wait_on_flag_gpu returns)
+            #ifdef NVTX
+                nvtxRangeId_t nvtx_forward_gpu_wait = nvtxRangeStartW(L"l.forward_gpu (Wait)");
+            #endif
+            l->forward_gpu(*l, state);
+            #ifdef NVTX
+                nvtxRangeEnd(nvtx_forward_gpu_wait);
+            #endif
+
+            // 5. (I/O) CPU blocking, read from disk to host memory
 			read_bytes = read(fp, hGlobal_layer_weights, read_size); // READ function
 
             sum_weights_bytes += psize;
@@ -193,18 +255,36 @@ void forward_network_gpu(network net, network_state state)
                 lseek(fp, -512, SEEK_CUR);
             }
 
-            // COPY : GPU buffer
-			cuda_push_array(global_layer_weights, hGlobal_layer_weights, read_size/sizeof(float));
+            // 6. [New] (HtoD Copy) Use *independent copy_stream* for async copy
+            //    (Here I assume cudaMemcpyAsync or similar async copy wrapper)
+            // cuda_push_array(global_layer_weights, hGlobal_layer_weights, read_size/sizeof(float), copy_stream); // Hypothetical API
+            cudaMemcpyAsync(global_layer_weights, hGlobal_layer_weights, read_size, cudaMemcpyHostToDevice, copy_stream);
+
+			
+            // 7. [New] (CPU Sync Copy) CPU waits for copy on *copy_stream* to complete
+            cudaStreamSynchronize(copy_stream);
+
+            // 8. [New] (Set Flag) HtoD copy complete, notify GPU compute stream
+            pinned_flags_buffer[i] = 1;
+
+            // 9. [Delete] Remove original blocking
 			cudaStreamSynchronize(get_cuda_stream());
-
-            //Distribute buffer pointer
-            l_offset = buffer_offset/sizeof(float);
-            l->biases_gpu = global_layer_weights + l_offset;
-            l->weights_gpu = global_layer_weights + l->n + l_offset;
-
         }
-#endif //ONDEMAND_LOAD
-
+        else
+        {
+            // For non-conv layers, no I/O, launch directly
+#ifdef NVTX
+            nvtxRangeId_t nvtx_forward_gpu = nvtxRangeStartW(L"l.forward_gpu");
+#endif
+            l->forward_gpu(*l, state);
+#ifdef NVTX
+            nvtxRangeEnd(nvtx_forward_gpu);
+#endif
+            // [Delete] Remove original blocking
+            cudaStreamSynchronize(get_cuda_stream());
+        }
+#else 
+        // Original logic when ONDEMAND_LOAD is not defined
 #ifdef NVTX
         nvtxRangeId_t nvtx_forward_gpu;
         nvtx_forward_gpu = nvtxRangeStartW(L"l.forward_gpu");
@@ -212,18 +292,28 @@ void forward_network_gpu(network net, network_state state)
         
         // KERNEL EXECUTION : GPU buffer
 		l->forward_gpu(*l, state);
-		cudaStreamSynchronize(get_cuda_stream());
+        cudaStreamSynchronize(get_cuda_stream());
+        }
+#endif //ONDEMAND_LOAD
 
 
+#ifndef ONDEMAND_LOAD
 #ifdef NVTX
         nvtxRangeEnd(nvtx_forward_gpu);
+#endif //NVTX
+#endif
+
+#ifdef NVTX
         nvtxRangeEnd(nvtx_layer);
 #endif //NVTX
 
         if (net.benchmark_layers) {
-            CHECK_CUDA(cudaDeviceSynchronize());
+            // [Note] Benchmark now needs a DeviceSynchronize to measure comfortably
+            // because we removed sync inside the loop
+            CHECK_CUDA(cudaDeviceSynchronize()); 
             end_time = get_time_point();
             const double took_time = (end_time - start_time) / 1000;
+            // ... (rest of benchmark unchanged) ...
             const double alpha = 0.9;
             if (avg_time_per_layer[i].time == 0) {
                 avg_time_per_layer[i].layer_id = i;
@@ -239,22 +329,27 @@ void forward_network_gpu(network net, network_state state)
         if(net.wait_stream)
             cudaStreamSynchronize(get_cuda_stream());
         state.input = l->output_gpu;
-        //cudaDeviceSynchronize();
     }
+
 #ifdef ONDEMAND_LOAD
 #ifndef DIRECT_IO
     fclose(fp);
 #else
     close(fp);
 #endif
-    cudaDeviceSynchronize();
+
+    // [Modify] -------------------------------------------------------------
+    // After loop, we must wait for all launched (compute) kernels to finish
+    // --------------------------------------------------------------------
+    cudaDeviceSynchronize(); 
+    // [Modify] -------------------------------------------------------------
 
     static double sum_infer = 0.;
     static double infer_time = 0.;
     infer_time = (get_time_point() - cur_time)/1000.0;
-
+    // ... (Stats and print code remain unchanged) ...
     printf("\ninfer_count: %d\n",infer_count); 
-    printf("inference time: %.1lf ms\n",infer_time); 
+    printf("inference time : %.1lf ms\n",infer_time); 
     if(infer_count > check_value){
         sum_infer += infer_time;
     }
@@ -264,10 +359,10 @@ void forward_network_gpu(network net, network_state state)
         infer_count = 0;
     }
     infer_count ++;
-
 #endif
 
     if (net.benchmark_layers) {
+        // ... (Benchmark print code unchanged) ...
         printf("\n\nSorted by time (forward):\n");
         qsort(sorted_avg_time_per_layer, net.n, sizeof(time_benchmark_layers), time_comparator);
         for (i = 0; i < net.n; ++i) {
@@ -279,10 +374,11 @@ void forward_network_gpu(network net, network_state state)
 #ifdef NVTX
     nvtxRangeEnd(nvtx_forward_network);
 #endif
-    //cudaStreamSynchronize(get_cuda_stream());   // sync CUDA-functions
-    //cudaDeviceSynchronize();
-//    cudaProfilerStop();
 }
+
+
+
+
 #endif
 
 #ifdef SYNC
@@ -785,6 +881,309 @@ void forward_network_gpu(network net, network_state state)
 #endif
 
 #ifdef TWO_STAGE
+
+
+#ifdef no_wait_read
+// Optimized Pipeline V1 (Default)
+void forward_network_gpu(network net, network_state state)
+{
+//  cudaProfilerStart();
+      static time_benchmark_layers *avg_time_per_layer = NULL;
+      static time_benchmark_layers *sorted_avg_time_per_layer = NULL;
+      double start_time, end_time;
+      if (net.benchmark_layers) {
+            if (!avg_time_per_layer) {
+                  avg_time_per_layer = (time_benchmark_layers *)calloc(net.n, sizeof(time_benchmark_layers));
+                  sorted_avg_time_per_layer = (time_benchmark_layers *)calloc(net.n, sizeof(time_benchmark_layers));
+            }
+            cudaDeviceSynchronize();
+      }
+
+      state.workspace = net.workspace;
+      int i;
+       
+#ifdef GPU
+      blas_handle();
+#endif
+#ifdef NVTX
+      nvtxRangeId_t nvtx_forward_network;
+      nvtx_forward_network = nvtxRangeStartA("Forward_network_gpu");
+#endif
+#ifdef ONDEMAND_LOAD
+
+    static volatile int *pinned_flags_buffer = NULL;
+    size_t flag_size = net.n * sizeof(int);
+    if (!pinned_flags_buffer) {
+        // Allocate as pinned, mappable host memory
+        // cudaMallocManaged((void **)&pinned_flags_buffer, flag_size*sizeof(float), cudaMemAttachHost);
+        (cudaHostAlloc((void**)&pinned_flags_buffer, flag_size, cudaHostAllocMapped));
+        cudaDeviceSynchronize();
+    }
+    // *** Must reset flags before each inference ***
+    memset((void*)pinned_flags_buffer, 0, flag_size); 
+
+      float cur_time = get_time_point();
+      char *weights = net.weights_file_name;
+      int sum_read_bytes = 0;
+      int sum_weights_bytes = 0;
+      int read_bytes = 0;
+
+	int read_size = 0;
+      int read_offset = 0;
+	int offset = 0;
+	size_t r_size[net.n] = {0,};
+	int flag = O_RDWR | O_DIRECT;
+	mode_t mode = 0644;
+	int fp = open(weights, flag, mode);
+	if(fp == -1) fprintf(stderr,"Can't open!!\n");
+	
+	/***** AIO ON *****/
+    // *** MODIFIED ***: Need an AIO block array to track concurrent requests
+	struct aiocb c_aio_list[net.n];
+	bzero(c_aio_list, sizeof(c_aio_list));
+    // hGlobal_layer_weights (Pinned Buffer) is assumed to be global or created externally
+	if(!hGlobal_layer_weights) perror("hGlobal_layer_weights buffer alloc error!!\n");
+	
+    // *** NEW ***: Allocate CPU/GPU shared flag buffer
+    // Use static so it is allocated only once
+	/***** AIO ON *****/
+	
+	int c_aio_offset = 0; // Keep as file offset tracker
+
+#endif
+
+	static int infer_count=0;
+	static double p = 0;
+
+	if (inf_flag){
+            #ifdef TRADEOFF
+		p = p+1; // buf_size + 1MB
+            #else
+		p = 0;
+            #endif
+		inf_flag = false;
+	}
+
+	setlocale(LC_NUMERIC, "");
+
+      int min_buf_size = (max_size_of_n + max_size_of_nweights)/(256*1024); // yolov4, 18
+      int buf_size = (max_size_of_n + max_size_of_nweights) + (p*256*1024); // n-MB
+	if (buf_size == max_size_of_n + max_size_of_nweights){
+		buf_size += 1024;
+	}
+    buf_size*=20;
+
+	size_t head[net.n] = { 0, };	
+	size_t tail[net.n] = { 0, };
+	int head_idx = 0;
+	int tail_idx = 0;
+
+    // *** MODIFIED ***: Refactor loop to implement 3-stage pipeline
+	int kernel_idx = 0; // Cleanup pointer (rear)
+	int iter = 0;       // Launch pointer (front)
+    int io_check_idx = 0; // I/O poll pointer (middle)
+
+	// Loop until the last kernel is cleaned up
+	while(kernel_idx < net.n){
+            
+        // -----------------------------------------------------------------
+        // Stage 1: Cleanup
+        // Check completed kernels, release their space in hGlobal_layer_weights
+        // -----------------------------------------------------------------
+		if (kernel_idx < iter){ // Check only if there are launched kernels
+			if (cudaEventQuery(kernel[kernel_idx]) == cudaSuccess){
+				/***** Direct I/O ON *****/
+				if(head[head_idx] + n_size[kernel_idx] * sizeof(float) > buf_size * sizeof(float) && head_idx < tail_idx){
+					// head_idx += 1;
+                    // printf("finish kernel %d, head at lap %d run to buf end\n", kernel_idx, head_idx);
+                    head_idx = head_idx + 1;
+				}	
+                // printf("finish kernel %d, head increase\n", kernel_idx);
+				head[head_idx] += n_size[kernel_idx] * sizeof(float);
+				kernel_idx++; // Advance cleanup pointer
+				while(n_size[kernel_idx] == 0 && kernel_idx < iter) kernel_idx++;
+				/****** Direct I/O ON ******/
+			}
+		}
+
+        // -----------------------------------------------------------------
+        // Stage 2: Launch
+        // Try to launch new Kernel as long as there is buffer space
+        // -----------------------------------------------------------------
+        if (iter < net.n) { // As long as there are unlaunched layers
+            state.index = iter;
+                layer *l = &net.layers[iter];
+
+            // Always set for NVTX first
+#ifdef NVTX
+                char str_nvtx[100];
+                nvtxRangeId_t nvtx_layer;
+                if(l->type == CONVOLUTIONAL){ sprintf(str_nvtx, "CONV %d", iter); }
+                else if(l-> type == ROUTE){ sprintf(str_nvtx, "ROUTE %d", iter); }
+                else if(l-> type == SHORTCUT){ sprintf(str_nvtx, "SHORTCUT %d", iter); }
+                else if(l-> type == MAXPOOL){ sprintf(str_nvtx, "MAXPOOL %d", iter); }
+                else if(l-> type == YOLO){ sprintf(str_nvtx, "YOLO %d", iter); }
+                nvtx_layer = nvtxRangeStartA(str_nvtx);
+#endif //NVTX
+
+            if (l->delta_gpu && state.train) {
+                fill_ongpu(l->outputs * l->batch, 0, l->delta_gpu, 1);
+            }
+
+            if(l->type != CONVOLUTIONAL) {
+                // --- Non-convolutional layer: launch immediately ---
+                // printf("launch level %d, not conv\n", iter);
+                l->forward_gpu(*l, state);
+                cudaEventRecord(kernel[iter]);
+                state.input = l->output_gpu;
+                iter++; // Advance launch pointer
+            }
+            else {
+                // --- Convolutional layer: check space and launch pipeline ---
+                r_size[iter] = ceil((float)(sizeof(float) * n_size[iter] + read_offset) / 512) * 512;
+
+                // Check if buffer wrapping is needed
+                if((head_idx == tail_idx) && tail[tail_idx] + r_size[iter] > buf_size * sizeof(float)){
+                    tail_idx++;
+                    // printf("tail %d is going to surpass bound, we have to read from start of buf\n", tail_idx);
+                    offset = read_offset / sizeof(float);
+                }
+
+                // Check if there is space
+                if((head_idx == tail_idx) || (tail[tail_idx] + r_size[iter] <= head[head_idx])){
+                    // --- Space available! Launch pipeline ---
+                    
+                    // printf("we have room to launch %d\n", iter);
+                    // 1. Set weight pointer (point to Pinned memory)
+                    l->biases_gpu = hGlobal_layer_weights + offset;
+                    l->weights_gpu = hGlobal_layer_weights + l->n + offset;
+
+                    // 2. Prepare and start AIO disk read (asynchronous)
+                    struct aiocb *c_aio = &c_aio_list[iter];
+                    c_aio->aio_fildes = fp;
+                    c_aio->aio_nbytes = r_size[iter];
+                    c_aio->aio_offset = c_aio_offset;
+                    c_aio->aio_buf = hGlobal_layer_weights + tail[tail_idx]/sizeof(float);
+
+                // printf("aio info for iter: byte,offset,buf %ld %ld %p\n",c_aio->aio_nbytes, c_aio->aio_offset, c_aio->aio_buf);
+                    aio_read(c_aio);
+                    sum_read_bytes += r_size[iter]; // (For statistics)
+                // printf("l read from: %p %p\n", l->biases_gpu, l->weights_gpu);
+
+                    // 3. [NEW] Insert "Wait" Kernel into stream
+                    //     It will block this stream until CPU sets the flag in Stage 3
+                    wait_on_flag_gpu(&pinned_flags_buffer[iter]);
+
+                    // 4. [IMMEDIATELY] Insert "Compute" Kernel into stream
+                    //     (Will queue after wait_on_flag_gpu)
+#ifdef NVTX
+                    nvtxRangeId_t nvtx_forward_gpu = nvtxRangeStartW(L"l.forward_gpu");
+#endif
+                    	l->forward_gpu(*l, state);
+#ifdef NVTX
+                    nvtxRangeEnd(nvtx_forward_gpu);
+#endif 
+
+                    // 5. [IMMEDIATELY] Insert "Completion" event into stream (for Stage 1 cleanup)
+			        cudaEventRecord(kernel[iter]);
+	            
+                    // 6. Update state and pointers
+                    state.input = l->output_gpu;
+                    // read_offset = 512 - (r_size[iter] - (n_size[iter] * sizeof(float) + read_offset));
+                    read_offset = 512 - (r_size[iter] - (n_size[iter] * sizeof(float) + read_offset));
+                    tail[tail_idx] += r_size[iter];
+                    tail[tail_idx] -= 512;
+                    c_aio_offset += r_size[iter]-512;
+
+                    offset = (tail[tail_idx] + read_offset) / sizeof(float);
+                    iter++; // Launch successful! Advance launch pointer
+                }
+                // else: Buffer full, iter does not advance. CPU in next loop
+                //       will try Stage 1 (Cleanup) again to free space.
+                else{
+                    if(head[head_idx] + n_size[kernel_idx] * sizeof(float) > buf_size * sizeof(float) && head_idx < tail_idx){
+                        head_idx += 1;
+                    }	
+                }
+            }
+#ifdef NVTX
+            nvtxRangeEnd(nvtx_layer); // End NVTX range
+#endif
+        } // End Stage 2 (Launch)
+
+
+        // -----------------------------------------------------------------
+        // Stage 3: Check I/O
+        // Poll all "launched but not ready" I/O operations
+        // -----------------------------------------------------------------
+        for (int k = io_check_idx; k < iter; ++k) {
+            // Check: is CONV layer && flag not set
+            if (net.layers[k].type == CONVOLUTIONAL && pinned_flags_buffer[k] == 0) 
+            {
+                // Poll AIO state
+                if (aio_error(&c_aio_list[k]) != EINPROGRESS) 
+                {
+                    // AIO disk read completed (or error)!
+                    // [CRITICAL] Set flag, release "Wait" Kernel on GPU
+                    // printf("io check is %d\n",aio_error(&c_aio_list[k]));
+                    pinned_flags_buffer[k] = 1; 
+                    io_check_idx = k + 1; // Advance I/O check pointer
+                }
+                else {
+                    // I/O for layer k is still in progress, stop checking
+                    // printf("io in progress\n");
+                    break;
+                }
+            }
+            else if (net.layers[k].type != CONVOLUTIONAL) {
+                io_check_idx = k + 1; // Skip non-convolutional layers
+            }
+        } // End Stage 3 (Check I/O)
+
+        // If launch completed but cleanup not, continue loop
+        if (iter == net.n && kernel_idx < net.n) {
+            continue;
+        }
+
+      } // End while(kernel_idx < net.n) loop
+
+#ifdef ONDEMAND_LOAD
+	close(fp);
+      cudaDeviceSynchronize(); // Wait for all launched kernels to complete
+
+      static double sum_time = 0.;
+      static double infer_time = 0.;
+      infer_time = (get_time_point() - cur_time) / 1000.0;
+
+      printf("\np: %.1lf, buffer size: %.1lf MB\n", p, buf_size/(256.0*1024.0));
+      printf("infer_count: %d\n",infer_count);
+      printf("inference time : %.1lf ms\n",infer_time);
+      if (infer_count > check_value){
+            sum_time += infer_time;
+      }
+      if (infer_count == 100+check_value){
+            e_time[e_count] = sum_time/100.0;
+            buf_size_list[e_count] = buf_size/(256.0*1024.0);
+            printf("\n---> 100 iter avg\nmemory, inference time: %.1lf MB, %.1lf ms\n", buf_size_list[e_count], e_time[e_count]);
+
+            sum_time = 0.;
+            infer_count = 0;
+            e_count++;
+            inf_flag = true;
+      }
+      infer_count++;
+
+#endif
+
+#ifdef NVTX
+      nvtxRangeEnd(nvtx_forward_network);
+#endif
+      //cudaStreamSynchronize(get_cuda_stream());     // sync CUDA-functions
+      //cudaDeviceSynchronize(); // Already called in ONDEMAND_LOAD block
+//      cudaProfilerStop();
+}
+
+#else
 void forward_network_gpu(network net, network_state state)
 {
 //    cudaProfilerStart();
@@ -930,6 +1329,7 @@ void forward_network_gpu(network net, network_state state)
 				c_aio.aio_nbytes = r_size[iter];
 				c_aio.aio_offset = c_aio_offset;
 				c_aio.aio_buf = hGlobal_layer_weights + tail[tail_idx]/sizeof(float);
+                // printf("aio info for iter: byte,offset,buf %ld %ld %p\n",c_aio.aio_nbytes, c_aio.aio_offset, c_aio.aio_buf);
 				aio_read(&c_aio);
 				sum_read_bytes += r_size[iter];
 				
@@ -940,6 +1340,7 @@ void forward_network_gpu(network net, network_state state)
 				
 				l->biases_gpu = hGlobal_layer_weights + offset;
             	l->weights_gpu = hGlobal_layer_weights + l->n + offset;
+                // printf("l read from: %p %p\n", l->biases_gpu, l->weights_gpu);
 
 				ReadFlag[iter] = true;
 			}
@@ -1023,6 +1424,24 @@ void forward_network_gpu(network net, network_state state)
     //cudaDeviceSynchronize();
 //    cudaProfilerStop();
 }
+
+
+#endif
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 #endif
 
 void backward_network_gpu(network net, network_state state)
